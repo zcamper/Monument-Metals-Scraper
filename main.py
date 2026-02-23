@@ -1,7 +1,8 @@
 import asyncio
+import json
 import re
 from datetime import datetime, timezone
-from urllib.parse import quote_plus, urljoin, urlparse
+from urllib.parse import quote_plus, urlparse
 
 from apify import Actor
 from bs4 import BeautifulSoup
@@ -10,6 +11,7 @@ from curl_cffi.requests import Session
 SITE_HOST = 'monumentmetals.com'
 SITE_HOSTS = {'monumentmetals.com', 'www.monumentmetals.com'}
 BASE_URL = 'https://monumentmetals.com'
+GRAPHQL_URL = 'https://monumentmetals.com/graphql'
 SEARCH_URL_TEMPLATE = 'https://monumentmetals.com/catalogsearch/result/?q={query}'
 AVAILABILITY_STATES = ['In Stock', 'Out of Stock', 'Pre-Order', 'Sold Out', 'Coming Soon', 'Discontinued']
 MAX_DESCRIPTION_LENGTH = 2000
@@ -17,6 +19,129 @@ SKIP_PATH_SEGMENTS = ['/about/', '/contact/', '/faq/', '/help/', '/blog/', '/cus
 
 products_scraped = 0
 scraped_urls: set[str] = set()
+
+# GraphQL query for product search
+SEARCH_QUERY = '''
+query ProductSearch($search: String!, $pageSize: Int!, $currentPage: Int!) {
+  products(search: $search, pageSize: $pageSize, currentPage: $currentPage) {
+    total_count
+    items {
+      name
+      sku
+      url_key
+      url_suffix
+      stock_status
+      image {
+        url
+      }
+      small_image {
+        url
+        label
+      }
+      price_range {
+        minimum_price {
+          final_price {
+            value
+            currency
+          }
+          regular_price {
+            value
+            currency
+          }
+        }
+      }
+      short_description {
+        html
+      }
+      description {
+        html
+      }
+    }
+  }
+}
+'''
+
+# GraphQL query for category products by URL key
+CATEGORY_QUERY = '''
+query CategoryProducts($urlKey: String!, $pageSize: Int!, $currentPage: Int!) {
+  categoryList(filters: { url_key: { eq: $urlKey } }) {
+    id
+    name
+    product_count
+    products(pageSize: $pageSize, currentPage: $currentPage) {
+      total_count
+      items {
+        name
+        sku
+        url_key
+        url_suffix
+        stock_status
+        image {
+          url
+        }
+        small_image {
+          url
+          label
+        }
+        price_range {
+          minimum_price {
+            final_price {
+              value
+              currency
+            }
+            regular_price {
+              value
+              currency
+            }
+          }
+        }
+        short_description {
+          html
+        }
+        description {
+          html
+        }
+      }
+    }
+  }
+}
+'''
+
+# GraphQL query for single product by URL key
+PRODUCT_QUERY = '''
+query ProductDetail($urlKey: String!) {
+  products(filter: { url_key: { eq: $urlKey } }, pageSize: 1) {
+    items {
+      name
+      sku
+      url_key
+      url_suffix
+      stock_status
+      image {
+        url
+      }
+      price_range {
+        minimum_price {
+          final_price {
+            value
+            currency
+          }
+          regular_price {
+            value
+            currency
+          }
+        }
+      }
+      short_description {
+        html
+      }
+      description {
+        html
+      }
+    }
+  }
+}
+'''
 
 
 def parse_price(price_str: str) -> float | None:
@@ -51,7 +176,6 @@ def is_category_url(url: str) -> bool:
     path = parsed.path.lower().strip('/')
     if not path:
         return True
-    # Monument Metals categories: /silver.html, /gold.html, /silver/silver-coins.html
     top_categories = ('silver', 'gold', 'platinum', 'palladium', 'copper', 'on-sale', 'new-arrivals', 'specials')
     segments = [s for s in path.replace('.html', '').split('/') if s]
     if len(segments) == 1 and segments[0] in top_categories:
@@ -76,144 +200,102 @@ def is_product_url(url: str) -> bool:
     path = parsed.path.strip('/')
     if not path:
         return False
-    # Monument Metals products end in .html and are NOT categories
     if path.endswith('.html') and not is_category_url(url):
         return True
     return False
 
 
-def extract_listing_products(html: str, base_url: str) -> list[dict]:
-    """Extract products from a Magento 2 listing page HTML."""
-    soup = BeautifulSoup(html, 'html.parser')
-    products = []
-    seen = set()
-
-    # Strategy 1: Magento 2 product-item selectors
-    for item in soup.select('.product-item, .product-item-info'):
-        link_el = (
-            item.select_one('a.product-item-link')
-            or item.select_one('a.product-item-photo')
-            or item.select_one('a[href]')
-        )
-        if not link_el:
-            continue
-
-        url = urljoin(base_url, link_el.get('href', ''))
-        if url in seen or not validate_url(url):
-            continue
-        seen.add(url)
-
-        name_el = item.select_one('.product-item-link, .product-item-name a, h2 a, h3 a')
-        name = name_el.get_text(strip=True) if name_el else (link_el.get('title', '') or link_el.get_text(strip=True))
-
-        price_el = item.select_one('.price-box .price, [data-price-type="finalPrice"] .price, .price-wrapper .price, .price')
-        price = price_el.get_text(strip=True) if price_el else None
-
-        img_el = item.select_one('img.product-image-photo, img[src]')
-        image = None
-        if img_el:
-            image = img_el.get('src') or img_el.get('data-src')
-
-        if name:
-            products.append({'url': url, 'name': name, 'price': price, 'image': image})
-
-    # Strategy 2: Broader product grid fallback
-    if not products:
-        for item in soup.select('.products-grid li, .products.list .item, ol.product-items > li'):
-            link_el = item.select_one('a[href]')
-            if not link_el:
-                continue
-            url = urljoin(base_url, link_el.get('href', ''))
-            if url in seen or not validate_url(url):
-                continue
-            seen.add(url)
-
-            name = link_el.get_text(strip=True) or link_el.get('title', '')
-            price_el = item.select_one('[class*="price"]')
-            price = price_el.get_text(strip=True) if price_el else None
-            img_el = item.select_one('img[src]')
-            image = img_el.get('src') if img_el else None
-
-            if name and len(name) > 3:
-                products.append({'url': url, 'name': name, 'price': price, 'image': image})
-
-    return products
+def url_key_from_url(url: str) -> str:
+    """Extract the URL key from a Monument Metals URL."""
+    parsed = urlparse(url)
+    path = parsed.path.strip('/')
+    if path.endswith('.html'):
+        path = path[:-5]
+    # Remove category prefixes (e.g., silver/product-slug -> product-slug)
+    segments = path.split('/')
+    return segments[-1] if segments else path
 
 
-def extract_product_details(html: str) -> dict:
-    """Extract product details from a Magento 2 product page HTML."""
-    soup = BeautifulSoup(html, 'html.parser')
+def graphql_request(http: Session, query: str, variables: dict, proxies: dict) -> dict | None:
+    """Execute a GraphQL request against the Monument Metals API."""
+    payload = json.dumps({'query': query, 'variables': variables})
+    headers = {
+        'Content-Type': 'application/json',
+        'Store': 'default',
+    }
+    try:
+        resp = http.post(GRAPHQL_URL, data=payload, headers=headers, proxies=proxies, timeout=30)
+        if resp.status_code != 200:
+            Actor.log.warning(f"GraphQL returned {resp.status_code}")
+            return None
+        data = resp.json()
+        if 'errors' in data:
+            Actor.log.warning(f"GraphQL errors: {data['errors']}")
+        return data.get('data')
+    except Exception as e:
+        Actor.log.error(f"GraphQL request failed: {e}")
+        return None
 
-    # Name
-    h1 = soup.select_one('h1.page-title, h1')
-    name = h1.get_text(strip=True) if h1 else None
+
+def parse_graphql_item(item: dict) -> dict:
+    """Parse a GraphQL product item into our standard format."""
+    name = item.get('name', '')
+    sku = item.get('sku', '')
+    url_key = item.get('url_key', '')
+    url_suffix = item.get('url_suffix', '.html')
+    url = f"{BASE_URL}/{url_key}{url_suffix}" if url_key else ''
 
     # Price
-    price_el = soup.select_one(
-        '.price-box .price, .product-info-price .price, '
-        '[data-price-type="finalPrice"] .price, .special-price .price, '
-        '.normal-price .price, span.price'
-    )
-    price_text = price_el.get_text(strip=True) if price_el else None
+    price_numeric = None
+    price_text = None
+    price_range = item.get('price_range', {})
+    min_price = price_range.get('minimum_price', {})
+    final = min_price.get('final_price', {})
+    if final and final.get('value') is not None:
+        price_numeric = float(final['value'])
+        price_text = f"${price_numeric:,.2f}"
 
-    # Image — og:image first, then product gallery
-    og_image = soup.select_one('meta[property="og:image"]')
-    image_url = og_image.get('content') if og_image else None
+    # Image
+    image_url = None
+    image = item.get('image', {})
+    if image and image.get('url'):
+        image_url = image['url']
     if not image_url:
-        img_el = soup.select_one('.gallery-placeholder img, .fotorama__stage img, .product-image-photo')
-        image_url = img_el.get('src') if img_el else None
-
-    # SKU
-    sku_el = soup.select_one('[itemprop="sku"], .product.attribute.sku .value, .sku .value')
-    sku = sku_el.get_text(strip=True) if sku_el else None
-    if not sku:
-        meta_sku = soup.select_one('meta[itemprop="sku"]')
-        sku = meta_sku.get('content') if meta_sku else None
+        small = item.get('small_image', {})
+        if small and small.get('url'):
+            image_url = small['url']
 
     # Availability
-    availability = "Unknown"
-    avail_el = soup.select_one('[itemprop="availability"]')
-    if avail_el:
-        avail_text = avail_el.get('content', '') or avail_el.get('href', '') or avail_el.get_text()
-        if 'InStock' in avail_text or 'instock' in avail_text.lower():
-            availability = "In Stock"
-        elif 'OutOfStock' in avail_text or 'outofstock' in avail_text.lower():
-            availability = "Out of Stock"
-        elif 'PreOrder' in avail_text or 'preorder' in avail_text.lower():
-            availability = "Pre-Order"
+    stock_status = item.get('stock_status', '')
+    if stock_status == 'IN_STOCK':
+        availability = 'In Stock'
+    elif stock_status == 'OUT_OF_STOCK':
+        availability = 'Out of Stock'
+    else:
+        availability = 'Unknown'
 
-    if availability == "Unknown":
-        page_text = soup.get_text()
-        for state in AVAILABILITY_STATES:
-            if state in page_text:
-                availability = state
-                break
-
-    # Description
-    desc_el = soup.select_one(
-        '.product.attribute.description .value, '
-        '[itemprop="description"], #description .value'
-    )
-    description = desc_el.get_text(strip=True)[:MAX_DESCRIPTION_LENGTH] if desc_el else None
+    # Description — prefer full description, fall back to short
+    description = None
+    desc = item.get('description', {})
+    if desc and desc.get('html'):
+        description = BeautifulSoup(desc['html'], 'html.parser').get_text(strip=True)
+    if not description:
+        short = item.get('short_description', {})
+        if short and short.get('html'):
+            description = BeautifulSoup(short['html'], 'html.parser').get_text(strip=True)
+    if description:
+        description = description[:MAX_DESCRIPTION_LENGTH]
 
     return {
+        'url': url,
         'name': name,
-        'price': price_text if price_text and '$' in str(price_text) else None,
-        'priceNumeric': parse_price(price_text) if price_text else None,
+        'price': price_text,
+        'priceNumeric': price_numeric,
         'imageUrl': image_url,
-        'sku': sku,
+        'sku': sku or None,
         'availability': availability,
         'description': description,
     }
-
-
-def get_next_page_url(html: str, base_url: str) -> str | None:
-    """Get the next page URL from Magento 2 pagination."""
-    soup = BeautifulSoup(html, 'html.parser')
-    next_link = soup.select_one('.pages a.next, a.action.next, .pages-items li.current + li a')
-    if next_link:
-        return urljoin(base_url, next_link.get('href', ''))
-    return None
 
 
 def init_session(proxies: dict) -> Session:
@@ -226,86 +308,114 @@ def init_session(proxies: dict) -> Session:
     return http
 
 
-async def scrape_listing(http: Session, url: str, proxies: dict, max_items: int) -> None:
+async def scrape_search(http: Session, query: str, proxies: dict, max_items: int) -> None:
+    """Scrape search results using the GraphQL API."""
     global products_scraped
-    page_num = 1
-    current_url = url
+    page = 1
+    page_size = min(40, max_items - products_scraped)
 
-    while current_url and products_scraped < max_items:
-        Actor.log.info(f"Fetching listing page {page_num}: {current_url}")
-        try:
-            response = http.get(current_url, proxies=proxies, timeout=30)
-        except Exception as e:
-            Actor.log.error(f"Failed to fetch listing {current_url}: {e}")
+    while products_scraped < max_items:
+        Actor.log.info(f"GraphQL search: query='{query}', page={page}, pageSize={page_size}")
+        data = graphql_request(http, SEARCH_QUERY, {
+            'search': query,
+            'pageSize': page_size,
+            'currentPage': page,
+        }, proxies)
+
+        if not data or 'products' not in data:
+            Actor.log.warning("No products data in GraphQL response")
             break
 
-        if response.status_code != 200:
-            Actor.log.warning(f"Non-200 status ({response.status_code}) for listing {current_url}")
+        products = data['products']
+        total = products.get('total_count', 0)
+        items = products.get('items', [])
+        Actor.log.info(f"GraphQL search: {total} total results, got {len(items)} on page {page}")
+
+        if not items:
             break
 
-        products = extract_listing_products(response.text, current_url)
-        Actor.log.info(f"Found {len(products)} products on listing page {page_num}")
-
-        skipped = 0
-        for product in products:
+        for item in items:
             if products_scraped >= max_items:
                 break
 
-            prod_url = product['url'].rstrip('/')
-            if not is_product_url(prod_url):
-                skipped += 1
-                continue
-            if prod_url in scraped_urls:
+            parsed = parse_graphql_item(item)
+            prod_url = parsed['url'].rstrip('/')
+            if not prod_url or prod_url in scraped_urls:
                 continue
             scraped_urls.add(prod_url)
 
-            try:
-                prod_resp = http.get(prod_url, proxies=proxies, timeout=30)
-                if prod_resp.status_code == 200:
-                    details = extract_product_details(prod_resp.text)
-                    await Actor.push_data({
-                        'url': prod_url,
-                        'name': details['name'] or product.get('name', ''),
-                        'price': details['price'] or (product.get('price') if product.get('price') and '$' in str(product.get('price')) else None),
-                        'priceNumeric': details['priceNumeric'] or parse_price(product.get('price')),
-                        'imageUrl': details['imageUrl'] or product.get('image'),
-                        'sku': details['sku'],
-                        'availability': details['availability'],
-                        'description': details['description'],
-                        'scrapedAt': datetime.now(timezone.utc).isoformat(),
-                    })
-                else:
-                    Actor.log.warning(f"Product page {prod_url} returned {prod_resp.status_code}, using listing data")
-                    price_text = product.get('price')
-                    await Actor.push_data({
-                        'url': prod_url,
-                        'name': product.get('name', ''),
-                        'price': price_text if price_text and '$' in str(price_text) else None,
-                        'priceNumeric': parse_price(price_text) if price_text else None,
-                        'imageUrl': product.get('image'),
-                        'sku': None,
-                        'availability': 'Unknown',
-                        'description': None,
-                        'scrapedAt': datetime.now(timezone.utc).isoformat(),
-                    })
-            except Exception as e:
-                Actor.log.warning(f"Failed to fetch product {prod_url}: {e}")
+            await Actor.push_data({
+                **parsed,
+                'url': prod_url,
+                'scrapedAt': datetime.now(timezone.utc).isoformat(),
+            })
 
             products_scraped += 1
             Actor.log.info(f"Scraped {products_scraped}/{max_items} products")
 
-        if skipped:
-            Actor.log.info(f"Skipped {skipped} non-product URLs")
-
-        next_url = get_next_page_url(response.text, current_url)
-        if next_url and next_url != current_url:
-            current_url = next_url
-            page_num += 1
-        else:
+        if len(items) < page_size:
             break
+        page += 1
+        page_size = min(40, max_items - products_scraped)
+
+
+async def scrape_category(http: Session, url: str, proxies: dict, max_items: int) -> None:
+    """Scrape category products using the GraphQL API."""
+    global products_scraped
+    url_key = url_key_from_url(url)
+    page = 1
+    page_size = min(40, max_items - products_scraped)
+
+    Actor.log.info(f"Scraping category via GraphQL: url_key='{url_key}'")
+
+    while products_scraped < max_items:
+        data = graphql_request(http, CATEGORY_QUERY, {
+            'urlKey': url_key,
+            'pageSize': page_size,
+            'currentPage': page,
+        }, proxies)
+
+        if not data or not data.get('categoryList'):
+            Actor.log.warning(f"No category found for url_key='{url_key}', trying as search")
+            await scrape_search(http, url_key.replace('-', ' '), proxies, max_items)
+            return
+
+        category = data['categoryList'][0]
+        products = category.get('products', {})
+        total = products.get('total_count', 0)
+        items = products.get('items', [])
+        Actor.log.info(f"Category '{category.get('name', url_key)}': {total} total, got {len(items)} on page {page}")
+
+        if not items:
+            break
+
+        for item in items:
+            if products_scraped >= max_items:
+                break
+
+            parsed = parse_graphql_item(item)
+            prod_url = parsed['url'].rstrip('/')
+            if not prod_url or prod_url in scraped_urls:
+                continue
+            scraped_urls.add(prod_url)
+
+            await Actor.push_data({
+                **parsed,
+                'url': prod_url,
+                'scrapedAt': datetime.now(timezone.utc).isoformat(),
+            })
+
+            products_scraped += 1
+            Actor.log.info(f"Scraped {products_scraped}/{max_items} products")
+
+        if len(items) < page_size:
+            break
+        page += 1
+        page_size = min(40, max_items - products_scraped)
 
 
 async def scrape_product(http: Session, url: str, proxies: dict, max_items: int) -> None:
+    """Scrape a single product using the GraphQL API."""
     global products_scraped
     if products_scraped >= max_items:
         return
@@ -315,27 +425,20 @@ async def scrape_product(http: Session, url: str, proxies: dict, max_items: int)
         return
     scraped_urls.add(url)
 
-    Actor.log.info(f"Fetching product ({products_scraped + 1}/{max_items}): {url}")
-    try:
-        response = http.get(url, proxies=proxies, timeout=30)
-    except Exception as e:
-        Actor.log.error(f"Failed to fetch product {url}: {e}")
+    url_key = url_key_from_url(url)
+    Actor.log.info(f"Fetching product via GraphQL ({products_scraped + 1}/{max_items}): url_key='{url_key}'")
+
+    data = graphql_request(http, PRODUCT_QUERY, {'urlKey': url_key}, proxies)
+    if not data or not data.get('products', {}).get('items'):
+        Actor.log.warning(f"Product not found via GraphQL: url_key='{url_key}'")
         return
 
-    if response.status_code != 200:
-        Actor.log.warning(f"Non-200 status ({response.status_code}) for product {url}")
-        return
+    item = data['products']['items'][0]
+    parsed = parse_graphql_item(item)
 
-    details = extract_product_details(response.text)
     await Actor.push_data({
+        **parsed,
         'url': url,
-        'name': details['name'],
-        'price': details['price'],
-        'priceNumeric': details['priceNumeric'],
-        'imageUrl': details['imageUrl'],
-        'sku': details['sku'],
-        'availability': details['availability'],
-        'description': details['description'],
         'scrapedAt': datetime.now(timezone.utc).isoformat(),
     })
 
@@ -352,13 +455,13 @@ async def main():
         search_terms = actor_input.get("search_terms", [])
         max_items = actor_input.get("max_items", 10)
 
+        search_queries = []
         start_urls = []
         for term in search_terms:
             term = term.strip()
             if term:
-                search_url = SEARCH_URL_TEMPLATE.format(query=quote_plus(term))
-                start_urls.append(search_url)
-                Actor.log.info(f"Added search term: '{term}' -> {search_url}")
+                search_queries.append(term)
+                Actor.log.info(f"Added search term: '{term}' (will use GraphQL API)")
 
         for item in start_urls_input:
             if isinstance(item, dict) and "url" in item:
@@ -372,12 +475,12 @@ async def main():
             else:
                 Actor.log.warning(f"Skipping non-Monument Metals URL: {url}")
 
-        if not start_urls:
+        if not search_queries and not start_urls:
             default_term = "Silver coin"
-            start_urls = [SEARCH_URL_TEMPLATE.format(query=quote_plus(default_term))]
+            search_queries = [default_term]
             Actor.log.info(f"No input provided, defaulting to search: '{default_term}'")
 
-        Actor.log.info(f"Starting Monument Metals Scraper with {len(start_urls)} start URLs, max_items={max_items}")
+        Actor.log.info(f"Starting Monument Metals Scraper with {len(search_queries)} search queries, {len(start_urls)} start URLs, max_items={max_items}")
 
         Actor.log.info("Configuring RESIDENTIAL proxy with US country")
         proxy_configuration = await Actor.create_proxy_configuration(
@@ -393,17 +496,33 @@ async def main():
 
         http = init_session(proxies)
 
+        # Process search queries via GraphQL API
+        for query in search_queries:
+            if products_scraped >= max_items:
+                break
+            await scrape_search(http, query, proxies, max_items)
+
+        # Process start URLs
         for url in start_urls:
             if products_scraped >= max_items:
                 break
 
-            if is_search_url(url) or is_category_url(url):
-                await scrape_listing(http, url, proxies, max_items)
+            if is_search_url(url):
+                # Extract query from search URL
+                from urllib.parse import parse_qs
+                parsed = urlparse(url)
+                qs = parse_qs(parsed.query)
+                query = qs.get('q', [''])[0]
+                if query:
+                    await scrape_search(http, query, proxies, max_items)
+            elif is_category_url(url):
+                await scrape_category(http, url, proxies, max_items)
             elif is_product_url(url):
                 await scrape_product(http, url, proxies, max_items)
             else:
-                Actor.log.warning(f"Could not classify URL, trying as listing: {url}")
-                await scrape_listing(http, url, proxies, max_items)
+                Actor.log.warning(f"Could not classify URL, trying as search: {url}")
+                url_key = url_key_from_url(url)
+                await scrape_search(http, url_key.replace('-', ' '), proxies, max_items)
 
         Actor.log.info(f'Scraping completed. Total products scraped: {products_scraped}')
 
